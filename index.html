@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pico-Flotte LCD</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      background: #121820;
+      color: #eef2f6;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .panel {
+      width: 100%;
+      max-width: 440px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .status {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      font-size: 14px;
+      color: #b8c4d4;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #f59e0b;
+      flex-shrink: 0;
+    }
+    .dot.connected {
+      background: #22c55e;
+    }
+    .lcd {
+      background: #0d3d85;
+      border: 4px solid #050a12;
+      border-radius: 10px;
+      padding: 16px 14px;
+      box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.45);
+    }
+    .lcd-line {
+      margin: 0;
+      font-family: "SFMono-Regular", Menlo, Monaco, Consolas, "Courier New", monospace;
+      font-size: clamp(14px, 4.4vw, 20px);
+      font-weight: 700;
+      line-height: 1.45;
+      letter-spacing: 0.03em;
+      color: #e6fae6;
+      white-space: pre;
+      overflow: hidden;
+    }
+    .row {
+      display: flex;
+      gap: 12px;
+    }
+    button {
+      flex: 1;
+      padding: 12px 14px;
+      border: none;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:active {
+      opacity: 0.85;
+    }
+    .btn-primary {
+      background: #2563eb;
+      color: #ffffff;
+    }
+    .btn-secondary {
+      background: #293548;
+      color: #e2e8f0;
+    }
+    .btn-connect {
+      background: #15803d;
+      color: #ffffff;
+    }
+  </style>
+</head>
+<body>
+  <main class="panel">
+    <div class="status">
+      <span id="dot" class="dot"></span>
+      <span id="statusText">Prêt — appuie sur Connecter</span>
+    </div>
+
+    <section class="lcd" aria-label="Écran LCD 4 par 20">
+      <pre id="line0" class="lcd-line">                    </pre>
+      <pre id="line1" class="lcd-line">                    </pre>
+      <pre id="line2" class="lcd-line">                    </pre>
+      <pre id="line3" class="lcd-line">                    </pre>
+    </section>
+
+    <div class="row">
+      <button id="btnNext" class="btn-primary" type="button">Suivant</button>
+      <button id="btnAll" class="btn-secondary" type="button">Tout</button>
+    </div>
+
+    <button id="btnConnect" class="btn-connect" type="button">Connecter à Pico-Flotte</button>
+  </main>
+
+  <script>
+    const SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+    const TX_CHAR_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+    const TARGET_NAME = "Pico-Flotte";
+
+    const decoder = new TextDecoder("utf-8");
+    const targets = new Map(); // txId -> { dist, cap, lastSeen }
+    let selectedId = null;     // null = vue globale (comme btn_all)
+    let rxBuffer = "";
+    let bleDevice = null;
+    let txChar = null;
+
+    const dotEl = document.getElementById("dot");
+    const statusEl = document.getElementById("statusText");
+    const btnConnect = document.getElementById("btnConnect");
+    const btnNext = document.getElementById("btnNext");
+    const btnAll = document.getElementById("btnAll");
+    const lineEls = [
+      document.getElementById("line0"),
+      document.getElementById("line1"),
+      document.getElementById("line2"),
+      document.getElementById("line3"),
+    ];
+
+    function setStatus(text, connected) {
+      statusEl.textContent = text;
+      dotEl.classList.toggle("connected", Boolean(connected));
+      btnConnect.textContent = connected ? "Déconnecter" : "Connecter à Pico-Flotte";
+    }
+
+    function pad20(text) {
+      const s = String(text).slice(0, 20);
+      return s.padEnd(20, " ");
+    }
+
+    // Même règle que format_label() sur le Pico :
+    // ID 1..8 -> "Flotte 1".."Flotte 8", ID >= 9 -> "Source 1", "Source 2", ...
+    function formatLabel(tid) {
+      const idNum = parseInt(tid, 10);
+      if (idNum >= 1 && idNum <= 8) {
+        return `Flotte ${idNum}`;
+      }
+      if (idNum >= 9) {
+        return `Source ${idNum - 8}`;
+      }
+      return `ID : ${tid}`;
+    }
+
+    function renderLcd() {
+      let lines;
+      if (selectedId === null) {
+        const recent = Array.from(targets.keys())
+          .sort((a, b) => targets.get(b).lastSeen - targets.get(a).lastSeen)
+          .slice(0, 4)
+          .sort();
+
+        lines = recent.map((tid) => {
+          const item = targets.get(tid);
+          return pad20(`${formatLabel(tid)} ${item.dist}m ${item.cap}d`);
+        });
+        while (lines.length < 4) {
+          lines.push(pad20(""));
+        }
+      } else {
+        lines = [
+          pad20(formatLabel(selectedId)),
+          pad20(""),
+          pad20(""),
+          pad20(""),
+        ];
+        if (targets.has(selectedId)) {
+          const item = targets.get(selectedId);
+          lines[1] = pad20(`Dist: ${item.dist} m`);
+          lines[2] = pad20(`Cap : ${item.cap} deg`);
+        } else {
+          lines[1] = pad20("En attente...");
+        }
+      }
+
+      for (let i = 0; i < 4; i++) {
+        lineEls[i].textContent = lines[i];
+      }
+    }
+
+    function handleIncomingChunk(chunk) {
+      rxBuffer += chunk;
+      const parts = rxBuffer.replace(/\r\n/g, "\n").split("\n");
+      rxBuffer = parts.pop() || "";
+
+      let updated = false;
+      for (const rawLine of parts) {
+        const line = rawLine.trim();
+        const fields = line.split(",");
+        if (fields.length !== 3) continue;
+        const [txId, dist, cap] = fields;
+        if (!txId) continue;
+        targets.set(txId, { dist, cap, lastSeen: performance.now() });
+        updated = true;
+      }
+      if (updated) {
+        renderLcd();
+      }
+    }
+
+    function onNotification(event) {
+      const value = event.target.value;
+      if (!value) return;
+      handleIncomingChunk(decoder.decode(value, { stream: true }));
+    }
+
+    function onDisconnected() {
+      txChar = null;
+      rxBuffer = "";
+      setStatus("Déconnecté", false);
+    }
+
+    async function toggleConnection() {
+      if (bleDevice && bleDevice.gatt && bleDevice.gatt.connected) {
+        bleDevice.gatt.disconnect();
+        return;
+      }
+
+      if (!navigator.bluetooth) {
+        setStatus("Web Bluetooth absent (utilise Chrome ou Bluefy)", false);
+        return;
+      }
+
+      try {
+        setStatus(`Recherche de ${TARGET_NAME}...`, false);
+        bleDevice = await navigator.bluetooth.requestDevice({
+          filters: [{ name: TARGET_NAME }, { services: [SERVICE_UUID] }],
+          optionalServices: [SERVICE_UUID],
+        });
+        bleDevice.addEventListener("gattserverdisconnected", onDisconnected);
+
+        setStatus(`Connexion à ${TARGET_NAME}...`, false);
+        const server = await bleDevice.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        txChar = await service.getCharacteristic(TX_CHAR_UUID);
+        txChar.addEventListener("characteristicvaluechanged", onNotification);
+        await txChar.startNotifications();
+
+        setStatus(`Connecté à ${TARGET_NAME}`, true);
+      } catch (err) {
+        setStatus(`Connexion annulée ou échouée : ${err.message}`, false);
+      }
+    }
+
+    btnNext.addEventListener("click", () => {
+      const ids = Array.from(targets.keys()).sort();
+      if (ids.length === 0) return;
+      const idx = ids.indexOf(selectedId);
+      selectedId = idx === -1 ? ids[0] : ids[(idx + 1) % ids.length];
+      renderLcd();
+    });
+
+    btnAll.addEventListener("click", () => {
+      selectedId = null;
+      renderLcd();
+    });
+
+    btnConnect.addEventListener("click", toggleConnection);
+    renderLcd();
+  </script>
+</body>
+</html>
